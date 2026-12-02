@@ -27,8 +27,8 @@ def get_secret(name: str, default=None):
 # ── Supabase credentials ──
 # Streamlit Cloud: Settings -> Secrets
 # Local: .env file (keep .env in .gitignore!)
-SUPABASE_URL = "https://bfxviifbzulbxdfybtro.supabase.co"
-SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJmeHZpaWZienVsYnhkZnlidHJvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODUwMzY2NDksImV4cCI6MjEwMDYxMjY0OX0.aTQJjN4D7WGo8URaoqu3axoloYW6xY46HdmRXx0xDfs"
+SUPABASE_URL = get_secret("SUPABASE_URL")
+SUPABASE_KEY = get_secret("SUPABASE_KEY")
 
 # ── UltraMsg WhatsApp API credentials ──
 ULTRAMSG_INSTANCE_ID = get_secret("ULTRAMSG_INSTANCE_ID")
@@ -169,6 +169,45 @@ def validate_gst_format(gst_number):
         return True, "✅ Valid GST format"
 
     return False, "❌ Invalid GST format. Expected 15 alphanumeric characters (e.g., 27AAFCA1234G2Z0)"
+
+
+def gst_already_exists(gst_number, exclude_request_id=None):
+    """
+    Check whether a GST number is already registered as a counter, or already
+    has a Pending request. Comparison is case-insensitive.
+
+    exclude_request_id: ignore this request when checking pending requests
+    (used when a TL is approving that very request).
+
+    Returns: (exists: bool, message: str)
+    """
+    gst = gst_number.strip().upper()
+
+    # 1) Already a counter in the partners table?
+    partner_res = (
+        supabase.table("partners")
+        .select("partner_id")
+        .ilike("gst_number", gst)
+        .limit(1)
+        .execute()
+    )
+    if partner_res.data:
+        return True, f"❌ GST {gst} is already registered as a counter. Duplicate GST numbers cannot be submitted."
+
+    # 2) Already waiting for TL approval?
+    pending_query = (
+        supabase.table("partner_requests")
+        .select("request_id")
+        .ilike("new_gst_number", gst)
+        .eq("status", "Pending")
+    )
+    if exclude_request_id is not None:
+        pending_query = pending_query.neq("request_id", exclude_request_id)
+    pending_res = pending_query.limit(1).execute()
+    if pending_res.data:
+        return True, f"❌ A request with GST {gst} is already pending approval."
+
+    return False, ""
 
 
 def fetch_all_rows(table_name, select="*", eq_filters=None):
@@ -328,7 +367,7 @@ def build_tps_template():
             "1. Fill the 'Employees' sheet: one row per employee. emp_id and emp_name are mandatory.",
             "2. Fill the 'Counters' sheet: one row per counter. partner_name, gst_number and emp_id are mandatory.",
             "3. emp_id in 'Counters' must match an emp_id in 'Employees'.",
-            "4. GST must be 15 characters, e.g. 27AAFCA1234G2Z0. Invalid GST rows are skipped.",
+            "4. GST must be 15 characters, e.g. 27AAFCA1234G2Z0. Invalid or duplicate GST rows are skipped.",
             "5. Do NOT rename or reorder column headers.",
             "6. Delete the sample rows before uploading.",
             "7. Upload this file in Admin Dashboard > Upload TPS Excel File and pick the matching sheets.",
@@ -536,7 +575,7 @@ def employee_dashboard():
         # ---- Request new partner/counter ----
         st.subheader("➕ Request New Counter/Partner")
 
-        st.info("📋 **GST Format:** 15 alphanumeric characters (e.g., 27AAFCA1234G2Z0)")
+        st.info("📋 **GST Format:** 15 alphanumeric characters (e.g., 27AAFCA1234G2Z0). A GST number that already exists in the system cannot be submitted again.")
 
         with st.form("new_partner_request"):
             col1, col2 = st.columns(2)
@@ -553,47 +592,59 @@ def employee_dashboard():
             submitted_new = st.form_submit_button("Submit Request", use_container_width=True)
 
             if submitted_new:
-                if new_partner_name and new_gst and reason:
-                    gst_valid, gst_message = validate_gst_format(new_gst)
-                    if gst_valid:
-                        try:
-                            request_data = {
-                                'emp_id': st.session_state.user_id,
-                                'emp_name': emp_data['emp_name'],
-                                'new_partner_name': new_partner_name,
-                                'new_gst_number': new_gst.strip().upper(),
-                                'new_city': new_city,
-                                'new_state': new_state,
-                                'reason': reason,
-                                'requested_date': datetime.now().isoformat(),
-                                'status': 'Pending'
-                            }
-                            supabase.table("partner_requests").insert(request_data).execute()
-
-                            # ── 🔔 WhatsApp Notify TL ──
-                            tl_info = get_tl_for_employee(st.session_state.user_id)
-                            if tl_info and tl_info.get("whatsapp_number"):
-                                msg = (
-                                    f"📢 *New Partner Request*\n\n"
-                                    f"👤 Employee: *{emp_data['emp_name']}* ({st.session_state.user_id})\n"
-                                    f"🏢 Region: *{tl_info.get('employee_region', '-')}*\n\n"
-                                    f"🆕 Partner: *{new_partner_name}*\n"
-                                    f"📋 GST: `{new_gst.strip().upper()}`\n"
-                                    f"📍 City/State: {new_city or '-'} / {new_state or '-'}\n"
-                                    f"📝 Reason: {reason}\n\n"
-                                    f"⏳ Status: *Pending Approval*\n"
-                                    f"🔗 Please review in the TL Dashboard."
-                                )
-                                send_whatsapp_notification(tl_info["whatsapp_number"], msg)
-
-                            st.success("✅ Request submitted successfully! Waiting for TL approval.")
-                            get_all_partners_df.clear()
-                        except Exception as e:
-                            st.error(f"Error submitting request: {str(e)}")
-                    else:
-                        st.error(gst_message)
-                else:
+                if not (new_partner_name and new_gst and reason):
                     st.error("Please fill all required fields (name, GST, reason)")
+                else:
+                    gst_valid, gst_message = validate_gst_format(new_gst)
+
+                    if not gst_valid:
+                        st.error(gst_message)
+                    else:
+                        # ── Duplicate GST check ──
+                        try:
+                            is_duplicate, dup_message = gst_already_exists(new_gst)
+                        except Exception as e:
+                            # Fail safe: if we can't verify, don't submit
+                            is_duplicate = True
+                            dup_message = f"Could not verify GST uniqueness: {str(e)}"
+
+                        if is_duplicate:
+                            st.error(dup_message)
+                        else:
+                            try:
+                                request_data = {
+                                    'emp_id': st.session_state.user_id,
+                                    'emp_name': emp_data['emp_name'],
+                                    'new_partner_name': new_partner_name,
+                                    'new_gst_number': new_gst.strip().upper(),
+                                    'new_city': new_city,
+                                    'new_state': new_state,
+                                    'reason': reason,
+                                    'requested_date': datetime.now().isoformat(),
+                                    'status': 'Pending'
+                                }
+                                supabase.table("partner_requests").insert(request_data).execute()
+
+                                # ── 🔔 WhatsApp Notify TL ──
+                                tl_info = get_tl_for_employee(st.session_state.user_id)
+                                if tl_info and tl_info.get("whatsapp_number"):
+                                    msg = (
+                                        f"📢 *New Partner Request*\n\n"
+                                        f"👤 Employee: *{emp_data['emp_name']}* ({st.session_state.user_id})\n"
+                                        f"🏢 Region: *{tl_info.get('employee_region', '-')}*\n\n"
+                                        f"🆕 Partner: *{new_partner_name}*\n"
+                                        f"📋 GST: `{new_gst.strip().upper()}`\n"
+                                        f"📍 City/State: {new_city or '-'} / {new_state or '-'}\n"
+                                        f"📝 Reason: {reason}\n\n"
+                                        f"⏳ Status: *Pending Approval*\n"
+                                        f"🔗 Please review in the TL Dashboard."
+                                    )
+                                    send_whatsapp_notification(tl_info["whatsapp_number"], msg)
+
+                                st.success("✅ Request submitted successfully! Waiting for TL approval.")
+                                get_all_partners_df.clear()
+                            except Exception as e:
+                                st.error(f"Error submitting request: {str(e)}")
 
         st.divider()
 
@@ -755,28 +806,39 @@ def tl_dashboard():
                         with col2:
                             if st.button("✅ Approve", key=f"approve_{req['request_id']}"):
                                 try:
-                                    supabase.table("partner_requests").update({
-                                        'status': 'Approved',
-                                        'tl_comments': tl_comment,
-                                        'reviewed_by': st.session_state.user_id,
-                                        'reviewed_date': datetime.now().isoformat()
-                                    }).eq("request_id", req['request_id']).execute()
+                                    # ── Re-check duplicate GST at approval time ──
+                                    is_duplicate, dup_message = gst_already_exists(
+                                        req['new_gst_number'],
+                                        exclude_request_id=req['request_id'],
+                                    )
+                                    if is_duplicate:
+                                        st.error(
+                                            f"{dup_message} Cannot approve - please reject this request "
+                                            f"or resolve the duplicate first."
+                                        )
+                                    else:
+                                        supabase.table("partner_requests").update({
+                                            'status': 'Approved',
+                                            'tl_comments': tl_comment,
+                                            'reviewed_by': st.session_state.user_id,
+                                            'reviewed_date': datetime.now().isoformat()
+                                        }).eq("request_id", req['request_id']).execute()
 
-                                    partner_data = {
-                                        'partner_id': f"P{datetime.now().strftime('%Y%m%d%H%M%S')}",
-                                        'partner_name': req['new_partner_name'],
-                                        'gst_number': req['new_gst_number'],
-                                        'city': req.get('new_city'),
-                                        'state': req.get('new_state'),
-                                        'emp_id': req['emp_id'],
-                                        'status': 'Active',
-                                        'created_date': datetime.now().isoformat()
-                                    }
-                                    supabase.table("partners").insert(partner_data).execute()
+                                        partner_data = {
+                                            'partner_id': f"P{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                                            'partner_name': req['new_partner_name'],
+                                            'gst_number': req['new_gst_number'],
+                                            'city': req.get('new_city'),
+                                            'state': req.get('new_state'),
+                                            'emp_id': req['emp_id'],
+                                            'status': 'Active',
+                                            'created_date': datetime.now().isoformat()
+                                        }
+                                        supabase.table("partners").insert(partner_data).execute()
 
-                                    st.success("✅ Request Approved!")
-                                    get_all_partners_df.clear()
-                                    st.rerun()
+                                        st.success("✅ Request Approved!")
+                                        get_all_partners_df.clear()
+                                        st.rerun()
                                 except Exception as e:
                                     st.error(f"Error: {str(e)}")
 
@@ -1051,6 +1113,7 @@ def admin_dashboard():
             - Expected columns for employees: emp_id, emp_name, region, sales_force_category, contact_number, email, field_operations_manager, reporting_manager, regional_manager
             - Expected columns for counters: partner_name, gst_number, city, state, emp_id (to link to employee)
             - GST numbers must be in valid format (15 alphanumeric characters, e.g., 27AAFCA1234G2Z0)
+            - Counters with a GST number that already exists (in the database or earlier in the file) are skipped
             - Tip: download the template below, fill it in, and upload it here
             """)
 
@@ -1136,7 +1199,17 @@ def admin_dashboard():
                         # Upload counters
                         counter_count = 0
                         invalid_gst_count = 0
+                        duplicate_gst_count = 0
                         run_stamp = datetime.now().strftime('%Y%m%d%H%M%S')
+
+                        # Load every GST already in the database (case-insensitive),
+                        # and keep adding to the set so duplicates inside the file
+                        # are caught as well.
+                        existing_rows = fetch_all_rows("partners", select="gst_number")
+                        known_gsts = {
+                            str(r.get("gst_number", "")).strip().upper()
+                            for r in existing_rows if r.get("gst_number")
+                        }
 
                         for idx, row in counter_df_upload.iterrows():
                             raw_gst = row.get("gst_number", "")
@@ -1147,6 +1220,11 @@ def admin_dashboard():
                             if not gst_valid:
                                 invalid_gst_count += 1
                                 st.warning(f"Row {idx+2}: Invalid GST format '{gst}' - Skipping this counter")
+                                continue
+
+                            if gst in known_gsts:
+                                duplicate_gst_count += 1
+                                st.warning(f"Row {idx+2}: GST '{gst}' already exists - Skipping this counter")
                                 continue
 
                             counter_data = {
@@ -1164,6 +1242,7 @@ def admin_dashboard():
                                 try:
                                     supabase.table("partners").insert(counter_data).execute()
                                     counter_count += 1
+                                    known_gsts.add(gst)
                                 except Exception as e:
                                     st.warning(f"Row {idx+2}: Could not insert counter - {str(e)}")
 
@@ -1174,6 +1253,7 @@ def admin_dashboard():
                         - Employees imported: {emp_count}
                         - Counters imported: {counter_count}
                         - Invalid GST numbers skipped: {invalid_gst_count}
+                        - Duplicate GST numbers skipped: {duplicate_gst_count}
                         """)
 
                         get_all_employees_df.clear()
