@@ -73,38 +73,30 @@ def send_whatsapp_notification(to_number: str, message: str) -> dict:
         return {"sent": False, "error": str(e)}
 
 
-def get_tl_for_employee(emp_id: str):
+def get_admin_whatsapp_numbers():
     """
-    Find the TL (including whatsapp_number) responsible for this employee's region.
-    Returns TL dict or None.
-    NOTE: Requires 'whatsapp_number' column in tl_users table.
+    Numbers that should be notified about new requests (the Admin).
+    Sources (all optional, merged):
+      - Secret / env var ADMIN_WHATSAPP_NUMBER (comma-separated for several)
+      - 'whatsapp_number' column in admin_users, if that column exists
+    Numbers: country code + number, no + or spaces (e.g. 919876543210)
     """
+    numbers = []
+
+    extra = get_secret("ADMIN_WHATSAPP_NUMBER")
+    if extra:
+        numbers.extend([n.strip() for n in str(extra).split(",") if n.strip()])
+
     try:
-        emp_res = supabase.table("employees").select("region, emp_name").eq("emp_id", emp_id).execute()
-        if not emp_res.data:
-            return None
-        emp_region = emp_res.data[0].get("region")
-        emp_name = emp_res.data[0].get("emp_name", emp_id)
+        res = supabase.table("admin_users").select("whatsapp_number").execute()
+        for r in (res.data or []):
+            n = r.get("whatsapp_number")
+            if n and str(n).strip():
+                numbers.append(str(n).strip())
+    except Exception:
+        pass  # column may not exist - that's fine
 
-        if not emp_region:
-            return None
-
-        for col in ("region", "Region", "REGION"):
-            try:
-                tl_res = supabase.table("tl_users").select("tl_id, tl_name, whatsapp_number").eq(col, emp_region).execute()
-                if tl_res.data and len(tl_res.data) > 0:
-                    tl = tl_res.data[0]
-                    tl["employee_region"] = emp_region
-                    tl["employee_name"] = emp_name
-                    return tl
-            except Exception as e:
-                if "does not exist" in str(e) or "42703" in str(e):
-                    continue
-                raise
-        return None
-    except Exception as e:
-        st.warning(f"Could not find TL for notification: {e}")
-        return None
+    return list(dict.fromkeys(numbers))  # de-duplicate, keep order
 
 
 # Page configuration
@@ -194,7 +186,7 @@ def gst_already_exists(gst_number, exclude_request_id=None):
     if partner_res.data:
         return True, f"❌ GST {gst} is already registered as a counter. Duplicate GST numbers cannot be submitted."
 
-    # 2) Already waiting for TL approval?
+    # 2) Already waiting for Admin approval?
     pending_query = (
         supabase.table("partner_requests")
         .select("request_id")
@@ -625,23 +617,24 @@ def employee_dashboard():
                                 }
                                 supabase.table("partner_requests").insert(request_data).execute()
 
-                                # ── 🔔 WhatsApp Notify TL ──
-                                tl_info = get_tl_for_employee(st.session_state.user_id)
-                                if tl_info and tl_info.get("whatsapp_number"):
+                                # ── 🔔 WhatsApp Notify Admin ──
+                                admin_numbers = get_admin_whatsapp_numbers()
+                                if admin_numbers:
                                     msg = (
                                         f"📢 *New Partner Request*\n\n"
                                         f"👤 Employee: *{emp_data['emp_name']}* ({st.session_state.user_id})\n"
-                                        f"🏢 Region: *{tl_info.get('employee_region', '-')}*\n\n"
+                                        f"🏢 Region: *{emp_data.get('region') or '-'}*\n\n"
                                         f"🆕 Partner: *{new_partner_name}*\n"
                                         f"📋 GST: `{new_gst.strip().upper()}`\n"
                                         f"📍 City/State: {new_city or '-'} / {new_state or '-'}\n"
                                         f"📝 Reason: {reason}\n\n"
                                         f"⏳ Status: *Pending Approval*\n"
-                                        f"🔗 Please review in the TL Dashboard."
+                                        f"🔗 Please review in the Admin Dashboard."
                                     )
-                                    send_whatsapp_notification(tl_info["whatsapp_number"], msg)
+                                    for _num in admin_numbers:
+                                        send_whatsapp_notification(_num, msg)
 
-                                st.success("✅ Request submitted successfully! Waiting for TL approval.")
+                                st.success("✅ Request submitted successfully! Waiting for Admin approval.")
                                 get_all_partners_df.clear()
                             except Exception as e:
                                 st.error(f"Error submitting request: {str(e)}")
@@ -655,7 +648,7 @@ def employee_dashboard():
         if requests_result.data and len(requests_result.data) > 0:
             request_df = pd.DataFrame(requests_result.data)
             cols = [c for c in ["request_id", "new_partner_name", "new_gst_number", "new_city", "new_state", "requested_date", "status", "tl_comments"] if c in request_df.columns]
-            st.dataframe(request_df[cols], use_container_width=True, hide_index=True)
+            st.dataframe(request_df[cols].rename(columns={"tl_comments": "admin_comments"}), use_container_width=True, hide_index=True)
         else:
             st.info("No requests yet")
 
@@ -703,22 +696,23 @@ def employee_dashboard():
                             }
                             supabase.table("counter_removal_requests").insert(removal_request_data).execute()
 
-                            # ── 🔔 WhatsApp Notify TL ──
-                            tl_info = get_tl_for_employee(st.session_state.user_id)
-                            if tl_info and tl_info.get("whatsapp_number"):
+                            # ── 🔔 WhatsApp Notify Admin ──
+                            admin_numbers = get_admin_whatsapp_numbers()
+                            if admin_numbers:
                                 msg = (
                                     f"🗑️ *Counter Removal Request*\n\n"
                                     f"👤 Employee: *{emp_data['emp_name']}* ({st.session_state.user_id})\n"
-                                    f"🏢 Region: *{tl_info.get('employee_region', '-')}*\n\n"
+                                    f"🏢 Region: *{emp_data.get('region') or '-'}*\n\n"
                                     f"🏬 Counter: *{selected_partner['partner_name']}*\n"
                                     f"📋 GST: `{selected_partner['gst_number']}`\n"
                                     f"📝 Reason: {removal_reason}\n\n"
                                     f"⏳ Status: *Pending Approval*\n"
-                                    f"🔗 Please review in the TL Dashboard."
+                                    f"🔗 Please review in the Admin Dashboard."
                                 )
-                                send_whatsapp_notification(tl_info["whatsapp_number"], msg)
+                                for _num in admin_numbers:
+                                    send_whatsapp_notification(_num, msg)
 
-                            st.success("✅ Removal request submitted! Waiting for TL approval.")
+                            st.success("✅ Removal request submitted! Waiting for Admin approval.")
                             get_all_partners_df.clear()
                         except Exception as e:
                             st.error(f"Error submitting removal request: {str(e)}")
@@ -736,7 +730,7 @@ def employee_dashboard():
         if removal_requests_result.data and len(removal_requests_result.data) > 0:
             removal_df = pd.DataFrame(removal_requests_result.data)
             cols = [c for c in ["partner_name", "gst_number", "removal_reason", "requested_date", "status", "tl_comments"] if c in removal_df.columns]
-            st.dataframe(removal_df[cols], use_container_width=True, hide_index=True)
+            st.dataframe(removal_df[cols].rename(columns={"tl_comments": "admin_comments"}), use_container_width=True, hide_index=True)
         else:
             st.info("No removal requests yet")
 
@@ -759,6 +753,8 @@ def tl_dashboard():
         else:
             st.warning("⚠️ TL region not assigned. Contact admin to set your region. Showing all regions until then.")
 
+        st.info("ℹ️ Approvals are handled by the Admin. This dashboard is view-only.")
+
         emp_df_all = get_all_employees_df()
         if tl_region and not emp_df_all.empty and "region" in emp_df_all.columns:
             region_emp_ids = set(emp_df_all[emp_df_all["region"] == tl_region]["emp_id"])
@@ -773,90 +769,18 @@ def tl_dashboard():
             "🗑️ Pending Removal Requests", "✅ Approved Removals"
         ])
 
-        # Tab 1: Pending Requests
+        # Tab 1: Pending Requests (view-only - the Admin approves)
         with tab1:
-            st.subheader("Pending Partner Requests")
+            st.subheader("Pending Partner Requests (awaiting Admin approval)")
             pending_result = supabase.table("partner_requests").select("*").eq("status", "Pending").order("requested_date").execute()
+            pending_rows = [req for req in (pending_result.data or []) if req.get('emp_id') in region_emp_ids]
 
-            if pending_result.data:
-                pending_result.data = [req for req in pending_result.data if req.get('emp_id') in region_emp_ids]
-
-            if pending_result.data and len(pending_result.data) > 0:
-                for req in pending_result.data:
-                    with st.container(border=True):
-                        col1, col2, col3 = st.columns([2, 2, 1])
-
-                        with col1:
-                            st.write(f"**Employee:** {req['emp_name']} ({req['emp_id']})")
-                            st.write(f"**New Partner:** {req['new_partner_name']}")
-                            st.write(f"**GST Number:** {req['new_gst_number']}")
-                            st.write(f"**City/State:** {req.get('new_city') or '-'} / {req.get('new_state') or '-'}")
-
-                        with col2:
-                            st.write(f"**Reason:** {req['reason']}")
-                            st.write(f"**Requested:** {req['requested_date']}")
-
-                        st.divider()
-
-                        col1, col2 = st.columns(2)
-
-                        with col1:
-                            tl_comment = st.text_area("Add Comments", key=f"comment_{req['request_id']}", height=80)
-
-                        with col2:
-                            if st.button("✅ Approve", key=f"approve_{req['request_id']}"):
-                                try:
-                                    # ── Re-check duplicate GST at approval time ──
-                                    is_duplicate, dup_message = gst_already_exists(
-                                        req['new_gst_number'],
-                                        exclude_request_id=req['request_id'],
-                                    )
-                                    if is_duplicate:
-                                        st.error(
-                                            f"{dup_message} Cannot approve - please reject this request "
-                                            f"or resolve the duplicate first."
-                                        )
-                                    else:
-                                        supabase.table("partner_requests").update({
-                                            'status': 'Approved',
-                                            'tl_comments': tl_comment,
-                                            'reviewed_by': st.session_state.user_id,
-                                            'reviewed_date': datetime.now().isoformat()
-                                        }).eq("request_id", req['request_id']).execute()
-
-                                        partner_data = {
-                                            'partner_id': f"P{datetime.now().strftime('%Y%m%d%H%M%S')}",
-                                            'partner_name': req['new_partner_name'],
-                                            'gst_number': req['new_gst_number'],
-                                            'city': req.get('new_city'),
-                                            'state': req.get('new_state'),
-                                            'emp_id': req['emp_id'],
-                                            'status': 'Active',
-                                            'created_date': datetime.now().isoformat()
-                                        }
-                                        supabase.table("partners").insert(partner_data).execute()
-
-                                        st.success("✅ Request Approved!")
-                                        get_all_partners_df.clear()
-                                        st.rerun()
-                                except Exception as e:
-                                    st.error(f"Error: {str(e)}")
-
-                            if st.button("❌ Reject", key=f"reject_{req['request_id']}"):
-                                try:
-                                    supabase.table("partner_requests").update({
-                                        'status': 'Rejected',
-                                        'tl_comments': tl_comment,
-                                        'reviewed_by': st.session_state.user_id,
-                                        'reviewed_date': datetime.now().isoformat()
-                                    }).eq("request_id", req['request_id']).execute()
-
-                                    st.error("❌ Request Rejected!")
-                                    st.rerun()
-                                except Exception as e:
-                                    st.error(f"Error: {str(e)}")
+            if pending_rows:
+                pending_df = pd.DataFrame(pending_rows)
+                cols = [c for c in ["emp_name", "emp_id", "new_partner_name", "new_gst_number", "new_city", "new_state", "reason", "requested_date"] if c in pending_df.columns]
+                st.dataframe(pending_df[cols], use_container_width=True, hide_index=True)
             else:
-                st.info("✅ All requests are processed!")
+                st.info("No pending requests")
 
         # Tab 2: Approved Requests
         with tab2:
@@ -993,68 +917,18 @@ def tl_dashboard():
                     mime="text/csv",
                 )
 
-        # Tab 6: Pending Removal Requests
+        # Tab 6: Pending Removal Requests (view-only - the Admin approves)
         with tab6:
-            st.subheader("Pending Counter Removal Requests")
+            st.subheader("Pending Counter Removal Requests (awaiting Admin approval)")
             pending_removal_result = supabase.table("counter_removal_requests").select("*").eq("status", "Pending").order("requested_date").execute()
+            pending_removal_rows = [req for req in (pending_removal_result.data or []) if req.get('emp_id') in region_emp_ids]
 
-            if pending_removal_result.data:
-                pending_removal_result.data = [req for req in pending_removal_result.data if req.get('emp_id') in region_emp_ids]
-
-            if pending_removal_result.data and len(pending_removal_result.data) > 0:
-                for req in pending_removal_result.data:
-                    with st.container(border=True):
-                        col1, col2, col3 = st.columns([2, 2, 1])
-
-                        with col1:
-                            st.write(f"**Employee:** {req['emp_name']} ({req['emp_id']})")
-                            st.write(f"**Counter to Remove:** {req['partner_name']}")
-                            st.write(f"**GST Number:** {req['gst_number']}")
-
-                        with col2:
-                            st.write(f"**Reason:** {req['removal_reason']}")
-                            st.write(f"**Requested:** {req['requested_date']}")
-
-                        st.divider()
-
-                        col1, col2 = st.columns(2)
-
-                        with col1:
-                            tl_comment = st.text_area("Add Comments", key=f"removal_comment_{req['partner_id']}", height=80)
-
-                        with col2:
-                            if st.button("✅ Approve & Remove", key=f"approve_removal_{req['partner_id']}"):
-                                try:
-                                    supabase.table("counter_removal_requests").update({
-                                        'status': 'Approved',
-                                        'tl_comments': tl_comment,
-                                        'reviewed_by': st.session_state.user_id,
-                                        'reviewed_date': datetime.now().isoformat()
-                                    }).eq("partner_id", req['partner_id']).eq("status", "Pending").execute()
-
-                                    supabase.table("partners").delete().eq("partner_id", req['partner_id']).execute()
-
-                                    st.success("✅ Counter removed successfully!")
-                                    get_all_partners_df.clear()
-                                    st.rerun()
-                                except Exception as e:
-                                    st.error(f"Error: {str(e)}")
-
-                            if st.button("❌ Reject Removal", key=f"reject_removal_{req['partner_id']}"):
-                                try:
-                                    supabase.table("counter_removal_requests").update({
-                                        'status': 'Rejected',
-                                        'tl_comments': tl_comment,
-                                        'reviewed_by': st.session_state.user_id,
-                                        'reviewed_date': datetime.now().isoformat()
-                                    }).eq("partner_id", req['partner_id']).eq("status", "Pending").execute()
-
-                                    st.error("❌ Removal request rejected!")
-                                    st.rerun()
-                                except Exception as e:
-                                    st.error(f"Error: {str(e)}")
+            if pending_removal_rows:
+                pending_removal_df = pd.DataFrame(pending_removal_rows)
+                cols = [c for c in ["emp_name", "emp_id", "partner_name", "gst_number", "removal_reason", "requested_date"] if c in pending_removal_df.columns]
+                st.dataframe(pending_removal_df[cols], use_container_width=True, hide_index=True)
             else:
-                st.info("✅ No pending removal requests!")
+                st.info("No pending removal requests")
 
         # Tab 7: Approved Removals
         with tab7:
@@ -1079,6 +953,191 @@ def tl_dashboard():
 # Admin Dashboard
 # ---------------------------------------------------------------
 
+def admin_approvals_section():
+    """Admin approves / rejects new-counter requests and counter-removal requests."""
+    st.subheader("✅ Approvals (Admin)")
+
+    emp_df_ap = get_all_employees_df()
+    if not emp_df_ap.empty and "region" in emp_df_ap.columns:
+        region_map = dict(zip(emp_df_ap["emp_id"], emp_df_ap["region"]))
+    else:
+        region_map = {}
+
+    new_pending = (
+        supabase.table("partner_requests").select("*")
+        .eq("status", "Pending").order("requested_date").execute().data or []
+    )
+    removal_pending = (
+        supabase.table("counter_removal_requests").select("*")
+        .eq("status", "Pending").order("requested_date").execute().data or []
+    )
+
+    tab_new, tab_removal, tab_history = st.tabs([
+        f"📥 New Counter Requests ({len(new_pending)})",
+        f"🗑️ Removal Requests ({len(removal_pending)})",
+        "📜 Decision History",
+    ])
+
+    # ---- Pending new counter requests ----
+    with tab_new:
+        if not new_pending:
+            st.info("✅ No pending new counter requests!")
+
+        for req in new_pending:
+            with st.container(border=True):
+                col1, col2 = st.columns(2)
+
+                with col1:
+                    st.write(f"**Employee:** {req['emp_name']} ({req['emp_id']})")
+                    st.write(f"**Region:** {region_map.get(req['emp_id']) or '-'}")
+                    st.write(f"**New Partner:** {req['new_partner_name']}")
+                    st.write(f"**GST Number:** {req['new_gst_number']}")
+
+                with col2:
+                    st.write(f"**City/State:** {req.get('new_city') or '-'} / {req.get('new_state') or '-'}")
+                    st.write(f"**Reason:** {req['reason']}")
+                    st.write(f"**Requested:** {req['requested_date']}")
+
+                admin_comment = st.text_area("Add Comments", key=f"admin_comment_{req['request_id']}", height=80)
+
+                btn1, btn2 = st.columns(2)
+
+                with btn1:
+                    if st.button("✅ Approve", key=f"admin_approve_{req['request_id']}", use_container_width=True):
+                        try:
+                            # Re-check duplicate GST at approval time
+                            is_duplicate, dup_message = gst_already_exists(
+                                req['new_gst_number'],
+                                exclude_request_id=req['request_id'],
+                            )
+                            if is_duplicate:
+                                st.error(
+                                    f"{dup_message} Cannot approve - please reject this request "
+                                    f"or resolve the duplicate first."
+                                )
+                            else:
+                                supabase.table("partner_requests").update({
+                                    'status': 'Approved',
+                                    'tl_comments': admin_comment,
+                                    'reviewed_by': st.session_state.user_id,
+                                    'reviewed_date': datetime.now().isoformat()
+                                }).eq("request_id", req['request_id']).execute()
+
+                                supabase.table("partners").insert({
+                                    'partner_id': f"P{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                                    'partner_name': req['new_partner_name'],
+                                    'gst_number': req['new_gst_number'],
+                                    'city': req.get('new_city'),
+                                    'state': req.get('new_state'),
+                                    'emp_id': req['emp_id'],
+                                    'status': 'Active',
+                                    'created_date': datetime.now().isoformat()
+                                }).execute()
+
+                                get_all_partners_df.clear()
+                                st.rerun()
+                        except Exception as e:
+                            st.error(f"Error: {str(e)}")
+
+                with btn2:
+                    if st.button("❌ Reject", key=f"admin_reject_{req['request_id']}", use_container_width=True):
+                        try:
+                            supabase.table("partner_requests").update({
+                                'status': 'Rejected',
+                                'tl_comments': admin_comment,
+                                'reviewed_by': st.session_state.user_id,
+                                'reviewed_date': datetime.now().isoformat()
+                            }).eq("request_id", req['request_id']).execute()
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error: {str(e)}")
+
+    # ---- Pending removal requests ----
+    with tab_removal:
+        if not removal_pending:
+            st.info("✅ No pending removal requests!")
+
+        for req in removal_pending:
+            with st.container(border=True):
+                col1, col2 = st.columns(2)
+
+                with col1:
+                    st.write(f"**Employee:** {req['emp_name']} ({req['emp_id']})")
+                    st.write(f"**Region:** {region_map.get(req['emp_id']) or '-'}")
+                    st.write(f"**Counter to Remove:** {req['partner_name']}")
+                    st.write(f"**GST Number:** {req['gst_number']}")
+
+                with col2:
+                    st.write(f"**Reason:** {req['removal_reason']}")
+                    st.write(f"**Requested:** {req['requested_date']}")
+
+                admin_comment = st.text_area("Add Comments", key=f"admin_removal_comment_{req['partner_id']}", height=80)
+
+                btn1, btn2 = st.columns(2)
+
+                with btn1:
+                    if st.button("✅ Approve & Remove", key=f"admin_approve_removal_{req['partner_id']}", use_container_width=True):
+                        try:
+                            supabase.table("counter_removal_requests").update({
+                                'status': 'Approved',
+                                'tl_comments': admin_comment,
+                                'reviewed_by': st.session_state.user_id,
+                                'reviewed_date': datetime.now().isoformat()
+                            }).eq("partner_id", req['partner_id']).eq("status", "Pending").execute()
+
+                            supabase.table("partners").delete().eq("partner_id", req['partner_id']).execute()
+
+                            get_all_partners_df.clear()
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error: {str(e)}")
+
+                with btn2:
+                    if st.button("❌ Reject Removal", key=f"admin_reject_removal_{req['partner_id']}", use_container_width=True):
+                        try:
+                            supabase.table("counter_removal_requests").update({
+                                'status': 'Rejected',
+                                'tl_comments': admin_comment,
+                                'reviewed_by': st.session_state.user_id,
+                                'reviewed_date': datetime.now().isoformat()
+                            }).eq("partner_id", req['partner_id']).eq("status", "Pending").execute()
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error: {str(e)}")
+
+    # ---- Decision history ----
+    with tab_history:
+        st.markdown("**New counter requests**")
+        hist_new = (
+            supabase.table("partner_requests").select("*")
+            .in_("status", ["Approved", "Rejected"]).order("reviewed_date", desc=True).execute().data or []
+        )
+        if hist_new:
+            hist_new_df = pd.DataFrame(hist_new)
+            cols = [c for c in ["emp_name", "new_partner_name", "new_gst_number", "new_city", "new_state",
+                                "status", "tl_comments", "reviewed_by", "requested_date", "reviewed_date"]
+                    if c in hist_new_df.columns]
+            st.dataframe(hist_new_df[cols].rename(columns={"tl_comments": "admin_comments"}),
+                         use_container_width=True, hide_index=True)
+        else:
+            st.info("No decisions yet")
+
+        st.markdown("**Counter removal requests**")
+        hist_rem = (
+            supabase.table("counter_removal_requests").select("*")
+            .in_("status", ["Approved", "Rejected"]).order("reviewed_date", desc=True).execute().data or []
+        )
+        if hist_rem:
+            hist_rem_df = pd.DataFrame(hist_rem)
+            cols = [c for c in ["emp_name", "partner_name", "gst_number", "removal_reason",
+                                "status", "tl_comments", "reviewed_by", "requested_date", "reviewed_date"]
+                    if c in hist_rem_df.columns]
+            st.dataframe(hist_rem_df[cols].rename(columns={"tl_comments": "admin_comments"}),
+                         use_container_width=True, hide_index=True)
+        else:
+            st.info("No decisions yet")
+
+
 def admin_dashboard():
     st.title(f"🛡️ Admin Dashboard - {st.session_state.user_name}")
 
@@ -1099,7 +1158,11 @@ def admin_dashboard():
             st.metric("Pending Requests", pending_n)
         with col4:
             approved_n = len(requests_df[requests_df["status"] == "Approved"]) if not requests_df.empty else 0
-            st.metric("Approved (TL confirmed)", approved_n)
+            st.metric("Approved Requests", approved_n)
+
+        st.divider()
+
+        admin_approvals_section()
 
         st.divider()
 
