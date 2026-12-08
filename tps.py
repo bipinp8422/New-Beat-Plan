@@ -23,11 +23,12 @@ def get_secret(name: str, default=None):
         pass  # No secrets.toml present (e.g. local run) - fall back to env
     return os.getenv(name, default)
 
+
 # ── Supabase credentials ──
 # Streamlit Cloud: Settings -> Secrets
 # Local: .env file (keep .env in .gitignore!)
-SUPABASE_URL = "https://bfxviifbzulbxdfybtro.supabase.co"
-SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJmeHZpaWZienVsYnhkZnlidHJvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODUwMzY2NDksImV4cCI6MjEwMDYxMjY0OX0.aTQJjN4D7WGo8URaoqu3axoloYW6xY46HdmRXx0xDfs"
+SUPABASE_URL = get_secret("SUPABASE_URL")
+SUPABASE_KEY = get_secret("SUPABASE_KEY")
 
 # ── UltraMsg WhatsApp API credentials ──
 ULTRAMSG_INSTANCE_ID = get_secret("ULTRAMSG_INSTANCE_ID")
@@ -168,7 +169,7 @@ def gst_already_exists(gst_number, exclude_request_id=None):
     has a Pending request. Comparison is case-insensitive.
 
     exclude_request_id: ignore this request when checking pending requests
-    (used when a TL is approving that very request).
+    (used when approving that very request).
 
     Returns: (exists: bool, message: str)
     """
@@ -503,14 +504,16 @@ def employee_dashboard():
                 "created_date": "Created Date",
             }
 
-            search_col, dl_col = st.columns([3, 1])
-            with search_col:
-                search = st.text_input("🔎 Search my counters (name, GST, city, state)", key="my_counter_search")
-            with dl_col:
-                st.write("")
+            search = st.text_input("🔎 Search my counters (name, GST, city, state)", key="my_counter_search")
 
-            st.write("**Download Options:**")
-            dl_col1, dl_col2 = st.columns(2)
+            partner_df = full_partner_df
+            if search:
+                mask = partner_df.apply(
+                    lambda r: search.lower() in " ".join(str(v).lower() for v in r.values), axis=1
+                )
+                partner_df = partner_df[mask]
+
+            counters_display_df = partner_df[display_cols].rename(columns=rename)
 
             profile_df = pd.DataFrame([{
                 "Employee ID": emp_data.get("emp_id"),
@@ -524,40 +527,33 @@ def employee_dashboard():
                 "Regional Manager": emp_data.get("regional_manager"),
             }])
 
-            counters_display_df = full_partner_df[display_cols].rename(columns=rename)
-
-            with dl_col1:
-                excel_bytes_formatted = to_excel_bytes_formatted({
-                    "My Profile": profile_df,
-                    "My Counters": counters_display_df,
-                })
+            # Download buttons - export exactly what the table below shows
+            cap_col, xl_col, csv_col = st.columns([2, 1, 1])
+            with cap_col:
+                st.caption(f"{len(counters_display_df)} counter(s)")
+            with xl_col:
                 st.download_button(
                     "📊 Download Excel",
-                    excel_bytes_formatted,
+                    to_excel_bytes_formatted({
+                        "My Profile": profile_df,
+                        "My Counters": counters_display_df,
+                    }),
                     file_name=f"TPS_{st.session_state.user_id}_{datetime.now().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
+                    key="emp_dl_xlsx",
                 )
-
-            with dl_col2:
-                csv_data = counters_display_df.to_csv(index=False).encode('utf-8')
+            with csv_col:
                 st.download_button(
                     "📄 Download CSV",
-                    csv_data,
+                    counters_display_df.to_csv(index=False).encode("utf-8"),
                     file_name=f"My_Counters_{st.session_state.user_id}_{datetime.now().strftime('%Y%m%d')}.csv",
                     mime="text/csv",
                     use_container_width=True,
+                    key="emp_dl_csv",
                 )
 
-            partner_df = full_partner_df
-            if search:
-                mask = partner_df.apply(
-                    lambda r: search.lower() in " ".join(str(v).lower() for v in r.values), axis=1
-                )
-                partner_df = partner_df[mask]
-
-            st.caption(f"{len(partner_df)} counter(s)")
-            st.dataframe(partner_df[display_cols].rename(columns=rename), use_container_width=True, hide_index=True)
+            st.dataframe(counters_display_df, use_container_width=True, hide_index=True)
         else:
             st.info("No counters assigned yet.")
 
@@ -752,7 +748,7 @@ def tl_dashboard():
         else:
             st.warning("⚠️ TL region not assigned. Contact admin to set your region. Showing all regions until then.")
 
-        st.info("ℹ️ Approvals are handled by the Admin. This dashboard is view-only.")
+        st.info("ℹ️ Approvals are handled by the Admin. You can reassign counters between employees of your region in the 'Reassign Counters' tab.")
 
         emp_df_all = get_all_employees_df()
         if tl_region and not emp_df_all.empty and "region" in emp_df_all.columns:
@@ -762,10 +758,11 @@ def tl_dashboard():
 
         st.divider()
 
-        tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+        tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
             "📥 Pending New Counter Requests", "✅ Approved Requests", "❌ Rejected Requests",
             "👥 All Employees", "🏬 All Counters (Excel view)",
-            "🗑️ Pending Removal Requests", "✅ Approved Removals"
+            "🗑️ Pending Removal Requests", "✅ Approved Removals",
+            "🔄 Reassign Counters"
         ])
 
         # Tab 1: Pending Requests (view-only - the Admin approves)
@@ -909,12 +906,25 @@ def tl_dashboard():
                 display_df = format_display(filtered)
                 st.dataframe(display_df, use_container_width=True, hide_index=True)
 
-                st.download_button(
-                    "⬇️ Download filtered view as CSV",
-                    display_df.to_csv(index=False).encode("utf-8"),
-                    file_name="tps_counters_export.csv",
-                    mime="text/csv",
-                )
+                dl1, dl2 = st.columns(2)
+                with dl1:
+                    st.download_button(
+                        "📊 Download filtered view (Excel)",
+                        to_excel_bytes_formatted({"Counters": display_df}),
+                        file_name=f"tps_counters_export_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key="tl_dl_xlsx",
+                    )
+                with dl2:
+                    st.download_button(
+                        "📄 Download filtered view (CSV)",
+                        display_df.to_csv(index=False).encode("utf-8"),
+                        file_name="tps_counters_export.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key="tl_dl_csv",
+                    )
 
         # Tab 6: Pending Removal Requests (view-only - the Admin approves)
         with tab6:
@@ -943,6 +953,104 @@ def tl_dashboard():
                 st.dataframe(approved_removal_df[cols], use_container_width=True, hide_index=True)
             else:
                 st.info("No approved removals")
+
+        # Tab 8: Reassign counters to another employee
+        with tab8:
+            st.subheader("🔄 Reassign Counters to Another Employee")
+
+            emp_all = get_all_employees_df()
+            if emp_all.empty:
+                st.info("No employees found.")
+            else:
+                region_emps = emp_all[emp_all["emp_id"].isin(region_emp_ids)].copy()
+                region_emps["label"] = (
+                    region_emps["emp_id"].astype(str) + " - " + region_emps["emp_name"].fillna("").astype(str)
+                )
+                label_to_id = dict(zip(region_emps["label"], region_emps["emp_id"]))
+
+                if len(label_to_id) < 2:
+                    st.info("At least two employees are needed in your region to reassign counters.")
+                else:
+                    # Always read fresh data here so a just-made transfer shows up
+                    live_partners = fetch_all_rows("partners")
+                    live_df = pd.DataFrame(live_partners)
+
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        from_label = st.selectbox("Move counters FROM", sorted(label_to_id.keys()), key="reassign_from")
+                    from_id = label_to_id.get(from_label)
+
+                    with c2:
+                        to_options = [l for l in sorted(label_to_id.keys()) if label_to_id[l] != from_id]
+                        to_label = st.selectbox("Move counters TO", to_options, key="reassign_to")
+                    to_id = label_to_id.get(to_label)
+
+                    if live_df.empty or "emp_id" not in live_df.columns:
+                        st.info("No counters found.")
+                    else:
+                        emp_counters = live_df[live_df["emp_id"] == from_id]
+
+                        if emp_counters.empty:
+                            st.info("This employee has no counters.")
+                        else:
+                            counter_map = {
+                                f"{r['partner_name']} ({r['gst_number']}) - {r.get('city') or '-'}": r["partner_id"]
+                                for _, r in emp_counters.iterrows()
+                            }
+                            select_all = st.checkbox("Select all counters of this employee", key="reassign_all")
+                            chosen = st.multiselect(
+                                "Counters to move",
+                                options=list(counter_map.keys()),
+                                default=list(counter_map.keys()) if select_all else [],
+                                key=f"reassign_pick_{from_id}_{select_all}",
+                            )
+                            reason = st.text_input("Reason (optional)", key="reassign_reason")
+
+                            if chosen and to_id:
+                                st.warning(
+                                    f"{len(chosen)} counter(s) will move from **{from_label}** to **{to_label}**."
+                                )
+
+                            if st.button("🔄 Reassign Selected Counters", type="primary",
+                                         disabled=not (chosen and to_id), key="reassign_btn"):
+                                try:
+                                    ids = [counter_map[c] for c in chosen]
+
+                                    supabase.table("partners").update({"emp_id": to_id}).in_("partner_id", ids).execute()
+
+                                    # Audit log (optional - works only if the table exists)
+                                    try:
+                                        log_rows = [{
+                                            "partner_id": pid,
+                                            "from_emp_id": from_id,
+                                            "to_emp_id": to_id,
+                                            "reassigned_by": st.session_state.user_id,
+                                            "reason": reason or None,
+                                            "reassigned_date": datetime.now().isoformat(),
+                                        } for pid in ids]
+                                        supabase.table("partner_transfers").insert(log_rows).execute()
+                                    except Exception:
+                                        pass
+
+                                    # Optional WhatsApp heads-up to Admin
+                                    admin_numbers = get_admin_whatsapp_numbers()
+                                    if admin_numbers:
+                                        msg = (
+                                            f"🔄 *Counters Reassigned*\n\n"
+                                            f"👨‍💼 By TL: *{st.session_state.user_name}* ({st.session_state.user_id})\n"
+                                            f"From: *{from_label}*\nTo: *{to_label}*\n"
+                                            f"🏬 Counters moved: *{len(ids)}*\n"
+                                            f"📝 Reason: {reason or '-'}"
+                                        )
+                                        for _num in admin_numbers:
+                                            send_whatsapp_notification(_num, msg)
+
+                                    get_all_partners_df.clear()
+                                    st.success(f"✅ {len(ids)} counter(s) reassigned to {to_label}.")
+                                    time.sleep(1)
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"Error reassigning counters: {str(e)}")
 
     except Exception as e:
         st.error(f"Error loading TL dashboard: {str(e)}")
