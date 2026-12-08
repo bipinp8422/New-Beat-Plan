@@ -27,8 +27,8 @@ def get_secret(name: str, default=None):
 # ── Supabase credentials ──
 # Streamlit Cloud: Settings -> Secrets
 # Local: .env file (keep .env in .gitignore!)
-SUPABASE_URL = "https://bfxviifbzulbxdfybtro.supabase.co"
-SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJmeHZpaWZienVsYnhkZnlidHJvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODUwMzY2NDksImV4cCI6MjEwMDYxMjY0OX0.aTQJjN4D7WGo8URaoqu3axoloYW6xY46HdmRXx0xDfs"
+SUPABASE_URL = get_secret("SUPABASE_URL")
+SUPABASE_KEY = get_secret("SUPABASE_KEY")
 
 # ── UltraMsg WhatsApp API credentials ──
 ULTRAMSG_INSTANCE_ID = get_secret("ULTRAMSG_INSTANCE_ID")
@@ -371,6 +371,92 @@ def build_tps_template():
         "Employees": emp_df,
         "Counters": counter_df,
     })
+
+
+def employee_wise_download_section(emp_df, partners_df, key_prefix):
+    """Download the partners/counters list employee-wise: one employee,
+    several employees, or all. Optionally one Excel sheet per employee."""
+    st.subheader("⬇️ Download Partners List by Employee")
+
+    if emp_df.empty or partners_df.empty:
+        st.info("No counters available to download.")
+        return
+
+    emp_cols = [c for c in ["emp_id", "region", "sales_force_category", "emp_name",
+                            "contact_number", "email", "field_operations_manager",
+                            "reporting_manager", "regional_manager"] if c in emp_df.columns]
+    merged = partners_df.merge(emp_df[emp_cols], on="emp_id", how="inner")
+
+    if merged.empty:
+        st.info("No counters available to download.")
+        return
+
+    counts = merged.groupby("emp_id").size().to_dict()
+    names = dict(zip(emp_df["emp_id"], emp_df["emp_name"].fillna("")))
+    label_to_id = {
+        f"{eid} - {names.get(eid, '')} ({n} counters)": eid
+        for eid, n in sorted(counts.items())
+    }
+
+    select_all = st.checkbox("Select all employees", key=f"{key_prefix}_dl_all")
+    chosen = st.multiselect(
+        "Select employee(s)",
+        options=list(label_to_id.keys()),
+        default=list(label_to_id.keys()) if select_all else [],
+        key=f"{key_prefix}_dl_pick_{select_all}",
+    )
+
+    if not chosen:
+        st.caption("Pick one or more employees to enable the download.")
+        return
+
+    chosen_ids = [label_to_id[c] for c in chosen]
+    selected = merged[merged["emp_id"].isin(chosen_ids)]
+    display_df = format_display(selected)
+
+    split_sheets = False
+    if len(chosen_ids) > 1:
+        split_sheets = st.checkbox(
+            "Separate Excel sheet for each employee",
+            value=True,
+            key=f"{key_prefix}_dl_split",
+        )
+
+    if split_sheets:
+        sheets = {"All Selected": display_df}
+        for eid in chosen_ids:
+            sheet_name = re.sub(r'[\[\]:*?/\\]', '', str(eid))[:31] or "Sheet"
+            sheets[sheet_name] = format_display(selected[selected["emp_id"] == eid])
+    else:
+        sheets = {"Counters": display_df}
+
+    stamp = datetime.now().strftime('%Y%m%d')
+    if len(chosen_ids) == 1:
+        base_name = f"Partners_{chosen_ids[0]}_{stamp}"
+    else:
+        base_name = f"Partners_{len(chosen_ids)}_employees_{stamp}"
+
+    st.caption(f"{len(chosen_ids)} employee(s) • {len(display_df)} counter(s)")
+
+    d1, d2 = st.columns(2)
+    with d1:
+        st.download_button(
+            "📊 Download Excel",
+            to_excel_bytes_formatted(sheets),
+            file_name=f"{base_name}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key=f"{key_prefix}_dl_emp_xlsx",
+        )
+    with d2:
+        st.download_button(
+            "📄 Download CSV",
+            display_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"{base_name}.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key=f"{key_prefix}_dl_emp_csv",
+        )
 
 
 # ---------------------------------------------------------------
@@ -925,6 +1011,9 @@ def tl_dashboard():
                         use_container_width=True,
                         key="tl_dl_csv",
                     )
+
+                st.divider()
+                employee_wise_download_section(emp_df, partners_df, key_prefix="tl")
 
         # Tab 6: Pending Removal Requests (view-only - the Admin approves)
         with tab6:
@@ -1561,6 +1650,9 @@ def admin_dashboard():
                 file_name=f"TPS_Counters_Filtered_{datetime.now().strftime('%Y%m%d')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
+
+            st.divider()
+            employee_wise_download_section(emp_df, partners_df, key_prefix="admin")
 
     except Exception as e:
         st.error(f"Error loading Admin dashboard: {str(e)}")
