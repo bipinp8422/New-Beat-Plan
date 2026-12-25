@@ -26,8 +26,8 @@ def get_secret(name: str, default=None):
 # ── Supabase credentials ──
 # Streamlit Cloud: Settings -> Secrets
 # Local: .env file (keep .env in .gitignore!)
-SUPABASE_URL = "https://bfxviifbzulbxdfybtro.supabase.co"
-SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJmeHZpaWZienVsYnhkZnlidHJvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODUwMzY2NDksImV4cCI6MjEwMDYxMjY0OX0.aTQJjN4D7WGo8URaoqu3axoloYW6xY46HdmRXx0xDfs"
+SUPABASE_URL = get_secret("SUPABASE_URL")
+SUPABASE_KEY = get_secret("SUPABASE_KEY")
 
 # ── UltraMsg WhatsApp API credentials ──
 ULTRAMSG_INSTANCE_ID = get_secret("ULTRAMSG_INSTANCE_ID")
@@ -259,6 +259,46 @@ def format_display(df, col_map=COUNTER_DISPLAY_COLS):
     cols = [c for c in col_map if c in df.columns]
     out = df[cols].rename(columns=col_map)
     return out
+
+
+def clean_text(value, upper=False):
+    if value is None or pd.isna(value):
+        return ""
+    value = re.sub(r"\s+", " ", str(value)).strip()
+    return value.upper() if upper else value
+
+
+def show_kpi_row(employees_df, partners_df, requests_df):
+    pending = int((requests_df["status"] == "Pending").sum()) if not requests_df.empty and "status" in requests_df else 0
+    approved = int((requests_df["status"] == "Approved").sum()) if not requests_df.empty and "status" in requests_df else 0
+    unique_gsts = partners_df["gst_number"].astype(str).str.upper().nunique() if not partners_df.empty and "gst_number" in partners_df else 0
+    metrics = [("Employees", len(employees_df), "👥"), ("Active counters", len(partners_df), "🏬"),
+               ("Unique GSTs", unique_gsts, "🧾"), ("Pending requests", pending, "⏳"), ("Approved requests", approved, "✅")]
+    for col, (label, value, icon) in zip(st.columns(5), metrics):
+        col.metric(f"{icon} {label}", f"{value:,}")
+
+
+def show_analysis(employees_df, partners_df, requests_df):
+    st.subheader("📈 Quick Analysis")
+    if employees_df.empty and partners_df.empty:
+        st.info("There is no data available for analysis yet.")
+        return
+    left, right = st.columns(2)
+    with left:
+        if not employees_df.empty and "region" in employees_df:
+            region_counts = employees_df["region"].fillna("Unassigned").value_counts().rename_axis("Region").reset_index(name="Employees")
+            st.caption("Employees by region")
+            st.dataframe(region_counts, use_container_width=True, hide_index=True)
+    with right:
+        assigned = partners_df["emp_id"].nunique() if not partners_df.empty and "emp_id" in partners_df else 0
+        average = len(partners_df) / assigned if assigned else 0
+        st.caption("Counter allocation")
+        st.write(f"Average counters per assigned employee: **{average:.1f}**")
+        st.write(f"Employees with no counter: **{max(len(employees_df) - assigned, 0)}**")
+    if not requests_df.empty and "status" in requests_df:
+        status_counts = requests_df["status"].fillna("Unknown").value_counts().rename_axis("Status").reset_index(name="Requests")
+        st.caption("Request status")
+        st.dataframe(status_counts, use_container_width=True, hide_index=True)
 
 
 def to_excel_bytes(sheets: dict):
@@ -1342,18 +1382,11 @@ def admin_dashboard():
         requests_result = supabase.table("partner_requests").select("*").execute()
         requests_df = pd.DataFrame(requests_result.data or [])
 
-        # ---- Overview metrics ----
-        col1, col2, col3, col4 = st.columns(4)
-        with col1:
-            st.metric("Total Employees", len(emp_df))
-        with col2:
-            st.metric("Total Counters", len(partners_df))
-        with col3:
-            pending_n = len(requests_df[requests_df["status"] == "Pending"]) if not requests_df.empty else 0
-            st.metric("Pending Requests", pending_n)
-        with col4:
-            approved_n = len(requests_df[requests_df["status"] == "Approved"]) if not requests_df.empty else 0
-            st.metric("Approved Requests", approved_n)
+        # ---- Management overview ----
+        st.caption(f"Last refreshed: {datetime.now().strftime('%d %b %Y, %I:%M %p')}")
+        show_kpi_row(emp_df, partners_df, requests_df)
+        with st.expander("View management analysis", expanded=True):
+            show_analysis(emp_df, partners_df, requests_df)
 
         st.divider()
 
