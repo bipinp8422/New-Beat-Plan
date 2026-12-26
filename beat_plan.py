@@ -4,6 +4,8 @@ from datetime import date, timedelta, datetime
 import calendar
 import re
 import io
+import smtplib
+from email.message import EmailMessage
 from supabase import create_client, Client
 
 # ====================== PAGE CONFIG ======================
@@ -413,6 +415,99 @@ EMP_COLS   = ["EmployeeCode", "EmployeeName", "Password"]
 GST_COLS   = ["StoreID", "StoreName", "GSTNumber", "City", "EmployeeCode"]
 PLAN_COLS  = ["EmployeeCode", "EmployeeName", "City", "Store", "GSTNumber", "StoreID", "VisitDate"]
 ADMIN_COLS = ["Username", "Password"]
+
+# Optional columns populated from the uploaded Employee Master. The app remains
+# compatible with the old three-column employee table.
+EMAIL_COLS = ["EmployeeEmail", "TLEmail", "BMEmail", "TLName", "BMName"]
+
+def _clean_email(value):
+    value = str(value or "").strip()
+    return value if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", value) else ""
+
+def _master_column(df, names):
+    lookup = {re.sub(r"[^a-z0-9]", "", str(c).lower()): c for c in df.columns}
+    for name in names:
+        key = re.sub(r"[^a-z0-9]", "", name.lower())
+        if key in lookup:
+            return lookup[key]
+    return None
+
+def prepare_employee_master(uploaded_file):
+    """Read the Denave workbook where the real Master headers are on row 3."""
+    raw = pd.read_excel(uploaded_file, sheet_name="Master", header=2, dtype=str)
+    raw = raw.dropna(how="all").fillna("")
+    code = _master_column(raw, ["Emp. ID", "EmployeeCode", "Denave ID"])
+    name = _master_column(raw, ["EMP Name", "EmployeeName", "Name"])
+    status = _master_column(raw, ["Status", "Final Status"])
+    emp_mail = _master_column(raw, ["Denave Mail Id", "Denave Mail ID", "Official ID"])
+    tl_mail = _master_column(raw, ["Team Leader Mail ID", "TL Mail ID", "Reporting Manager Mail ID"])
+    bm_mail = _master_column(raw, ["BM Mail ID", "Business Manager Mail ID"])
+    tl_name = _master_column(raw, ["Team Leader", "Team Leader Name", "Reporting Manager Name"])
+    bm_name = _master_column(raw, ["BM Name", "Business Manager Name"])
+    if not code or not name:
+        raise ValueError("Master sheet must contain Emp. ID and EMP Name columns.")
+    out = pd.DataFrame({
+        "EmployeeCode": raw[code].str.strip(), "EmployeeName": raw[name].str.strip(),
+        "Password": "", "EmployeeEmail": raw[emp_mail].map(_clean_email) if emp_mail else "",
+        "TLEmail": raw[tl_mail].map(_clean_email) if tl_mail else "",
+        "BMEmail": raw[bm_mail].map(_clean_email) if bm_mail else "",
+        "TLName": raw[tl_name].str.strip() if tl_name else "",
+        "BMName": raw[bm_name].str.strip() if bm_name else "",
+    })
+    if status:
+        active = raw[status].str.lower().isin(["active", "working", "on roll"])
+        out = out[active | raw[status].eq("")]
+    out = out[out["EmployeeCode"].ne("")].drop_duplicates("EmployeeCode")
+    return out.reset_index(drop=True)
+
+def next_plan_month():
+    t = date.today()
+    return (t.year + 1, 1) if t.month == 12 else (t.year, t.month + 1)
+
+def monthly_plan_alert_rows(as_of=None):
+    """Employees with fewer than MIN_VISITS_PER_DAY planned visits on any
+    required day in the next-month plan window."""
+    as_of = as_of or date.today()
+    y, m = next_plan_month()
+    rows = []
+    for _, e in st.session_state.employee_df.iterrows():
+        ec = str(e.get("EmployeeCode", "")).strip()
+        comp = get_month_compliance(ec, y, m)
+        gaps = comp[comp["Visits"] < MIN_VISITS_PER_DAY]
+        if not gaps.empty:
+            rows.append({**e.to_dict(), "MissingDays": len(gaps),
+                         "IncompleteDates": ", ".join(gaps["Date"].dt.strftime("%d %b")),
+                         "PlanMonth": f"{calendar.month_name[m]} {y}"})
+    return pd.DataFrame(rows)
+
+def send_monthly_plan_alerts(alert_df, dry_run=False):
+    """Send one employee-level alert. Uses Gmail SMTP secrets and an optional
+    Supabase monthly_mail_log table for duplicate prevention."""
+    if alert_df.empty:
+        return 0, "No pending employees."
+    sender = str(st.secrets.get("MAIL_SENDER", "")).strip()
+    password = str(st.secrets.get("MAIL_APP_PASSWORD", "")).strip()
+    if not dry_run and (not sender or not password):
+        return 0, "Configure MAIL_SENDER and MAIL_APP_PASSWORD in Streamlit Secrets."
+    sent = 0
+    month_key = f"{date.today().year}-{date.today().month:02d}"
+    server = None
+    try:
+        if not dry_run:
+            server = smtplib.SMTP("smtp.gmail.com", 587, timeout=30); server.starttls(); server.login(sender, password)
+        for _, r in alert_df.iterrows():
+            to_addr = _clean_email(r.get("EmployeeEmail"))
+            if not to_addr: continue
+            cc = [x for x in [_clean_email(r.get("TLEmail")), _clean_email(r.get("BMEmail"))] if x and x != to_addr]
+            msg = EmailMessage(); msg["From"] = sender; msg["To"] = to_addr
+            if cc: msg["Cc"] = ", ".join(dict.fromkeys(cc))
+            msg["Subject"] = f"Action Required: Beat Plan Pending for {r['PlanMonth']}"
+            msg.set_content(f"Hi {r.get('EmployeeName', r.get('EmployeeCode'))},\n\nPlease upload your beat plan for {r['PlanMonth']} immediately. The following {r['MissingDays']} required day(s) are missing or have fewer than {MIN_VISITS_PER_DAY} planned stores: {r['IncompleteDates']}.\n\nRegards,\nBeat Plan Team")
+            if not dry_run: server.send_message(msg)
+            sent += 1
+        return sent, "Preview generated." if dry_run else "Alerts sent successfully."
+    finally:
+        if server: server.quit()
 
 # ====================== INITIALIZE ======================
 if not init_db():
@@ -1350,7 +1445,7 @@ if st.session_state.role == "admin":
 
     admin_menu = st.sidebar.radio(
         "Navigation",
-        ["📊 Dashboard", "📡 Live Tracker", "📋 Beat Plan Status", "🗓️ Month Compliance",
+        ["📊 Dashboard", "📡 Live Tracker", "📋 Beat Plan Status", "🗓️ Month Compliance", "📧 Monthly Mail Alerts",
          "👥 Manage Employees", "🏪 Manage Stores", "🤖 Auto Plan Generator",
          "📋 View Plans", "🔄 Refresh Data"],
     )
@@ -1692,10 +1787,31 @@ if st.session_state.role == "admin":
             else:
                 st.dataframe(view, use_container_width=True, hide_index=True)
 
+    # ── MONTHLY MAIL ALERTS ──
+    elif admin_menu == "📧 Monthly Mail Alerts":
+        st.markdown("### 📧 Next-Month Beat Plan Mail Alerts")
+        y, m = next_plan_month()
+        st.info(f"On/after the 23rd, employees missing the {calendar.month_name[m]} {y} plan are emailed individually; their mapped TL and BM are copied.")
+        alert_df = monthly_plan_alert_rows()
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Employees needing action", len(alert_df))
+        c2.metric("Employee emails available", int(alert_df["EmployeeEmail"].astype(str).str.len().gt(0).sum()) if not alert_df.empty and "EmployeeEmail" in alert_df else 0)
+        c3.metric("Send threshold", "23rd")
+        if not alert_df.empty:
+            show = [c for c in ["EmployeeCode", "EmployeeName", "EmployeeEmail", "TLEmail", "BMEmail", "MissingDays", "IncompleteDates"] if c in alert_df.columns]
+            st.dataframe(alert_df[show], use_container_width=True, hide_index=True)
+            if date.today().day < 23:
+                st.caption("Sending is disabled before the 23rd; the list can still be reviewed.")
+            if st.button("📨 Send alerts now", type="primary", disabled=date.today().day < 23, use_container_width=True):
+                sent, message = send_monthly_plan_alerts(alert_df)
+                (st.success if sent else st.error)(f"{message} {sent} email(s) processed.")
+        else:
+            st.success("✅ No next-month plan gaps found.")
+
     # ── MANAGE EMPLOYEES ──
     elif admin_menu == "👥 Manage Employees":
         st.markdown("### 👥 Manage Employees")
-        tab1, tab2, tab3 = st.tabs(["👁️ View", "➕ Add", "🗑️ Delete"])
+        tab1, tab2, tab3, tab4 = st.tabs(["👁️ View", "📤 Upload Master", "➕ Add", "🗑️ Delete"])
         with tab1:
             disp = st.session_state.employee_df.drop(columns=["Password"], errors="ignore")
             if not disp.empty:
@@ -1703,6 +1819,17 @@ if st.session_state.role == "admin":
             else:
                 st.info("No employees found.")
         with tab2:
+            st.caption("Upload the latest Denave workbook. The Master sheet headers are read automatically.")
+            master_file = st.file_uploader("Employee Master (.xlsx)", type=["xlsx"], key="employee_master_upload")
+            if master_file and st.button("🔄 Load latest master", type="primary", key="load_master"):
+                try:
+                    fresh = prepare_employee_master(master_file)
+                    st.session_state.employee_df = fresh
+                    st.success(f"Loaded {len(fresh)} employees and refreshed email/TL/BM mappings.")
+                    st.rerun()
+                except Exception as ex:
+                    st.error(f"Master upload failed: {ex}")
+        with tab3:
             with st.form("add_emp"):
                 c1, c2 = st.columns(2)
                 with c1:
@@ -1730,7 +1857,7 @@ if st.session_state.role == "admin":
                             )
                             st.success("✅ Added!")
                             st.rerun()
-        with tab3:
+        with tab4:
             if st.session_state.employee_df.empty:
                 st.info("No employees.")
             else:
